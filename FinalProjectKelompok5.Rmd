@@ -1,0 +1,239 @@
+---
+title: "Analisis Pengaruh Leprosy terhadap Mortalitas dan Hubungannya dengan Healthcare Access menggunakan K-Means Clustering dan Regresi Linear Sederhana: Studi Kasus Kanada Tahun 2011-2024"
+author: "Kelompok 5"
+date: "2024-12-15"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# Instalasi library yang diperlukan
+packages <- c("dplyr", "caret", "ggplot2", "tidyverse", "cluster", "factoextra", "FactoMineR", "dbscan")
+
+for (pkg in packages) {
+  if (!require(pkg, character.only = TRUE)) install.packages(pkg)
+}
+
+# Pemanggilan library
+library(dplyr)
+library(caret)
+library(ggplot2)
+library(tidyverse)
+library(cluster)
+library(factoextra)
+library(FactoMineR)
+library(dbscan)
+```
+
+
+```{r}
+# Membaca dataset
+data <- read.csv("Global Health Statistics.csv")
+
+# Filter data untuk Kanada, Tahun 2011-2024, Penyakit Leprosy
+canada_leprosy <- data %>%
+  filter(Country == "Canada", Year %in% c(2011:2024), Disease.Name == "Leprosy") %>%
+  select(Mortality.Rate = `Mortality.Rate....`, 
+         Healthcare.Access = `Healthcare.Access....`) %>%
+  drop_na()
+
+# Lihat dimensi dataset
+cat("Dimensi dataset:", dim(canada_leprosy), "\n")
+summary(canada_leprosy)
+```
+
+```{r}
+# Normalisasi data
+normalized_data <- scale(canada_leprosy %>% select(Mortality.Rate, Healthcare.Access))
+
+# Visualisasi distribusi data setelah normalisasi
+par(mfrow = c(1, 2))
+boxplot(normalized_data[, 1], main = "Mortality Rate - Normalized")
+boxplot(normalized_data[, 2], main = "Healthcare Access - Normalized")
+```
+
+```{r}
+# PCA Analysis
+pca_result <- PCA(normalized_data, scale.unit = TRUE, graph = FALSE)
+summary(pca_result)
+
+# Ambil skor PCA untuk dua dimensi pertama
+pca_scores <- as.data.frame(pca_result$ind$coord)
+```
+
+```{r}
+# Elbow Method untuk jumlah cluster optimal
+set.seed(123)
+elbow_method <- fviz_nbclust(pca_scores, kmeans, method = "wss")
+elbow_method + labs(title = "Elbow Method untuk Menentukan Jumlah Cluster Optimal")
+
+# Silhouette Method untuk jumlah cluster optimal
+silhouette_method <- fviz_nbclust(pca_scores, kmeans, method = "silhouette")
+silhouette_method + labs(title = "Silhouette Method untuk Menentukan Jumlah Cluster Optimal")
+```
+
+```{r}
+# Menyusun metode untuk mencoba jumlah cluster yang berbeda
+sil_scores <- data.frame(k = integer(), silhouette = numeric())
+
+# Coba beberapa jumlah cluster (2-6)
+for (k in 2:6) {
+  kmeans_result <- kmeans(pca_scores[, 1:2], centers = k, nstart = 50)
+  silhouette_kmeans <- silhouette(kmeans_result$cluster, dist(pca_scores[, 1:2]))
+  sil_score <- mean(silhouette_kmeans[, 3])  # Silhouette width is in the 3rd column
+  sil_scores <- rbind(sil_scores, data.frame(k = k, silhouette = sil_score))
+}
+
+# Plot Silhouette Score untuk jumlah cluster yang berbeda
+ggplot(sil_scores, aes(x = k, y = silhouette)) +
+  geom_line() + 
+  geom_point() +
+  labs(title = "Silhouette Score untuk Jumlah Cluster yang Berbeda", 
+       x = "Jumlah Cluster", y = "Silhouette Score") +
+  theme_minimal()
+
+# Pilih jumlah cluster dengan Silhouette Score tertinggi
+optimal_k <- sil_scores[which.max(sil_scores$silhouette), "k"]
+cat("Jumlah cluster optimal berdasarkan Silhouette Score:", optimal_k, "\n")
+
+# K-Means dengan jumlah cluster optimal
+set.seed(123)
+kmeans_result_optimal <- kmeans(pca_scores[, 1:2], centers = optimal_k, nstart = 50)
+pca_scores$Cluster <- as.factor(kmeans_result_optimal$cluster)
+
+# Visualisasi Hasil Clustering dengan PCA untuk jumlah cluster optimal
+fviz_cluster(list(data = pca_scores[, 1:2], cluster = kmeans_result_optimal$cluster)) +
+  labs(title = paste("Clustering Hasil PCA dengan", optimal_k, "Cluster")) +
+  theme_minimal()
+
+# Hitung Silhouette Score untuk K-Means dengan jumlah cluster optimal
+silhouette_kmeans_optimal <- silhouette(kmeans_result_optimal$cluster, dist(pca_scores[, 1:2]))
+mean_silhouette_kmeans_optimal <- mean(silhouette_kmeans_optimal[, 3])
+cat("Silhouette Score untuk K-Means dengan", optimal_k, "cluster:", round(mean_silhouette_kmeans_optimal, 3), "\n")
+```
+
+```{r}
+# DBSCAN Clustering
+# Menggunakan DBSCAN pada data PCA
+dbscan_result <- dbscan(pca_scores[, 1:2], eps = 0.5, minPts = 5)
+
+# Cek jumlah data di setiap cluster
+cat("Jumlah data di setiap cluster:\n")
+print(table(dbscan_result$cluster))
+
+# Menambahkan cluster DBSCAN ke data
+pca_scores$DBSCAN_Cluster <- as.factor(dbscan_result$cluster)
+
+# Visualisasi hasil DBSCAN
+fviz_cluster(list(data = pca_scores[, 1:2], cluster = dbscan_result$cluster)) +
+  labs(title = "DBSCAN Clustering Hasil PCA") +
+  theme_minimal()
+
+# Mengatasi Noise Points (Cluster 0)
+# Hapus noise points (cluster 0) untuk menghitung silhouette score
+valid_clusters <- dbscan_result$cluster != 0  # Check for valid clusters (exclude noise)
+
+if (sum(valid_clusters) < 2) {
+  cat("Tidak ada cukup data untuk perhitungan silhouette.\n")
+} else {
+  pca_scores_without_noise <- pca_scores[valid_clusters, ]
+
+  # Hitung Distances Matrix
+  dist_matrix <- dist(pca_scores_without_noise[, 1:2])  # Calculate the distance matrix
+  
+  # Silhouette calculation
+  silhouette_dbscan <- silhouette(dbscan_result$cluster[valid_clusters], dist_matrix)
+
+  # Hitung dan tampilkan Silhouette Score
+  if (inherits(silhouette_dbscan, "silhouette")) {
+    mean_silhouette_dbscan <- mean(silhouette_dbscan[, 3])  # Access the silhouette width correctly
+    cat("Silhouette Score untuk DBSCAN:", round(mean_silhouette_dbscan, 3), "\n")
+  } else {
+    cat("Tidak ada nilai Silhouette yang valid.\n")
+  }
+}
+```
+
+
+```{r}
+# Outlier Detection
+find_outliers <- function(x) {
+  Q1 <- quantile(x, 0.25)
+  Q3 <- quantile(x, 0.75)
+  IQR <- Q3 - Q1
+  lower_bound <- Q1 - 1.5 * IQR
+  upper_bound <- Q3 + 1.5 * IQR
+  return(which(x < lower_bound | x > upper_bound))
+}
+
+# Deteksi Outlier pada dataset awal
+outliers_mortality <- find_outliers(canada_leprosy$Mortality.Rate)
+outliers_healthcare <- find_outliers(canada_leprosy$Healthcare.Access)
+
+cat("Jumlah outlier pada Mortality Rate:", length(outliers_mortality), "\n")
+cat("Jumlah outlier pada Healthcare Access:", length(outliers_healthcare), "\n")
+
+# Visualisasi outliers
+boxplot(canada_leprosy$Mortality.Rate, main = "Outliers pada Mortality Rate", col = "orange")
+points(outliers_mortality, canada_leprosy$Mortality.Rate[outliers_mortality], col = "red", pch = 19)
+```
+
+```{r}
+# Regresi Linear setelah PCA
+regression_model <- lm(pca_scores$Dim.1 ~ pca_scores$Dim.2)
+summary(regression_model)
+
+# Visualisasi Regresi Linear setelah PCA
+ggplot(pca_scores, aes(x = Dim.2, y = Dim.1)) +
+  geom_point(color = "blue") +
+  geom_smooth(method = "lm", color = "red") +
+  labs(title = "Regresi Linear pada Dimensi PCA",
+       x = "Dimensi 2", y = "Dimensi 1") +
+  theme_minimal()
+
+# Prediksi dan evaluasi tambahan
+predicted <- predict(regression_model)
+actual <- pca_scores$Dim.1
+mae <- mean(abs(predicted - actual))
+r_squared <- summary(regression_model)$r.squared
+cat("Mean Absolute Error (MAE):", round(mae, 3), "\n")
+cat("R-squared:", round(r_squared, 3), "\n")
+
+```
+```{r}
+# Summary Keseluruhan Analisis
+cat("Summary Keseluruhan\n")
+
+# 1. Dataset Overview
+cat("1. Dataset Overview\n")
+cat("Dimensi dataset:", dim(canada_leprosy), "\n")
+
+# 2. PCA Summary
+cat("2. PCA Summary\n")
+cat("Komponen Utama: \n")
+print(summary(pca_result)$importance)
+
+# 3. Clustering Analysis
+cat("3. Clustering Analysis\n")
+cat("Jumlah cluster optimal (Elbow):", optimal_k, "\n")
+cat("Silhouette Score untuk K-Means:", round(mean_silhouette_kmeans_optimal, 3), "\n")
+
+# Exception Handling untuk DBSCAN
+if (exists("mean_silhouette_dbscan")) {
+  cat("Silhouette Score untuk DBSCAN:", round(mean_silhouette_dbscan, 3), "\n")
+} else {
+  cat("Silhouette Score untuk DBSCAN tidak ditemukan.\n")
+  cat("Metode DBSCAN tidak optimal untuk dataset ini.\n")
+  cat("Direkomendasikan untuk menggunakan metode lain seperti K-Means.\n")
+}
+
+# 4. Regresi Linear
+cat("4. Regresi Linear:\n")
+cat("Koefisien:\n")
+print(summary(regression_model)$coefficients)
+cat("Mean Absolute Error (MAE):", round(mae, 3), "\n")
+cat("R-squared:", round(r_squared, 3), "\n")
+```
